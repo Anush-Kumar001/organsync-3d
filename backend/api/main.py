@@ -24,8 +24,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from backend.constants import ACTION_NAMES, FEATURE_NAMES, ORGAN_NAMES  # noqa: E402
 from backend.coordinator.synergy_coordinator import MultiOrganSynergyCoordinator  # noqa: E402
-from backend.data.etl_icu import ACTION_NAMES, FEATURE_NAMES, ORGAN_NAMES  # noqa: E402
 from backend.services.adaption_client import (  # noqa: E402
     DISPLAY_NAMES,
     PARAM_BOUNDS,
@@ -142,8 +142,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     coordinator = MultiOrganSynergyCoordinator(weights_dir=WEIGHTS_DIR)
-    coordinator.eval()
-    # Warm up single-row inference so first API call stays under 50 ms
+    # Warm up single-row inference so first API call stays fast
     warmup_vec = np.array(
         [[PRESETS["stable_recovery_baseline"]["vitals"][f] for f in FEATURE_NAMES]],
         dtype=np.float32,
@@ -264,8 +263,8 @@ def _run_analysis(
     )
     out = coordinator(raw_vec)
 
-    risks = out["organ_risks"][0].detach().cpu().numpy()
-    deltas = out["action_deltas"][0].detach().cpu().numpy()
+    risks = out["organ_risks"][0]
+    deltas = out["action_deltas"][0]
 
     organ_states: List[Dict[str, Any]] = []
     for o_idx, o_name in enumerate(ORGAN_NAMES):
@@ -315,8 +314,8 @@ def _run_analysis(
             }
         )
 
-    base_prob = round(float(out["baseline_survival_prob"][0, 0].item()), 4)
-    post_prob = round(float(out["post_synergy_survival_prob"][0, 0].item()), 4)
+    base_prob = round(float(out["baseline_survival_prob"][0, 0]), 4)
+    post_prob = round(float(out["post_synergy_survival_prob"][0, 0]), 4)
 
     survival_metrics = {
         "baseline_prob": base_prob,

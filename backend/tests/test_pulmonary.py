@@ -1,4 +1,4 @@
-"""Unit tests for PulmonarySubagent and BaseOrganSubagent hybrid outputs."""
+"""Unit tests for PulmonarySubagent and BaseOrganSubagent pure NumPy outputs."""
 
 from __future__ import annotations
 
@@ -6,13 +6,12 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.data.etl_icu import FEATURE_NAMES  # noqa: E402
+from backend.constants import FEATURE_NAMES  # noqa: E402
 from backend.subagents.pulmonary_agent import PulmonarySubagent  # noqa: E402
 
 WEIGHTS_DIR = PROJECT_ROOT / "backend" / "weights"
@@ -40,13 +39,11 @@ def _make_raw_row(**overrides: float) -> np.ndarray:
 
 def test_pulmonary_output_shapes_and_bounds() -> None:
     agent = PulmonarySubagent()
-    if (WEIGHTS_DIR / "pulmonary_rf.joblib").exists() and (
-        WEIGHTS_DIR / "pulmonary_nn.pt"
-    ).exists():
+    if (WEIGHTS_DIR / "pulmonary_rf.joblib").exists():
         agent.load_checkpoints(WEIGHTS_DIR)
 
     batch_size = 4
-    scaled_batch = torch.randn(batch_size, 12, dtype=torch.float32)
+    scaled_batch = np.random.randn(batch_size, 12).astype(np.float32)
     raw_batch = np.stack(
         [
             _make_raw_row(),
@@ -62,9 +59,9 @@ def test_pulmonary_output_shapes_and_bounds() -> None:
     assert out["rf_risk"].shape == (batch_size, 1)
     assert out["action_deltas"].shape == (batch_size, 5)
     assert out["veto_mask"].shape == (batch_size, 5)
-    assert out["veto_mask"].dtype == torch.bool
-    assert torch.all(out["rf_risk"] >= 0.0) and torch.all(out["rf_risk"] <= 1.0)
-    assert torch.all(out["action_deltas"] >= -1.0) and torch.all(
+    assert out["veto_mask"].dtype == bool
+    assert np.all(out["rf_risk"] >= 0.0) and np.all(out["rf_risk"] <= 1.0)
+    assert np.all(out["action_deltas"] >= -1.0) and np.all(
         out["action_deltas"] <= 1.0
     )
 
@@ -72,7 +69,6 @@ def test_pulmonary_output_shapes_and_bounds() -> None:
 def test_pulmonary_hard_red_line_hypoxic_ventilator_veto() -> None:
     agent = PulmonarySubagent()
 
-    # Case 1: Hypoxic & high PEEP -> intermittent hemodialysis (index 4) MUST be vetoed
     hypoxic_vent_row = _make_raw_row(pao2_fio2_ratio=135.0, ventilator_peep=14.0)
     veto_mask, reasons = agent.check_hard_red_lines(hypoxic_vent_row)
     assert veto_mask.shape == (5,)
@@ -82,13 +78,11 @@ def test_pulmonary_hard_red_line_hypoxic_ventilator_veto() -> None:
     assert len(reasons) == 1
     assert "intermittent_hd_disconnect" in reasons[0]
 
-    # Case 2: Only PEEP >= 10 -> index 4 MUST be vetoed
     high_peep_row = _make_raw_row(pao2_fio2_ratio=240.0, ventilator_peep=10.0)
     veto_mask_peep, reasons_peep = agent.check_hard_red_lines(high_peep_row)
     assert bool(veto_mask_peep[4]) is True
     assert len(reasons_peep) == 1
 
-    # Case 3: Stable patient -> no vetoes
     stable_row = _make_raw_row(pao2_fio2_ratio=350.0, ventilator_peep=5.0)
     veto_mask_stable, reasons_stable = agent.check_hard_red_lines(stable_row)
     assert not np.any(veto_mask_stable)

@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
-import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -31,7 +30,7 @@ class HepaticSubagent(BaseOrganSubagent):
 
     def check_hard_red_lines(
         self,
-        raw_state_row: Union[np.ndarray, torch.Tensor, Sequence[float], Dict[str, float]],
+        raw_state_row: Union[np.ndarray, Sequence[float], Dict[str, float]],
     ) -> Tuple[np.ndarray, List[str]]:
         """
         Hepatic Hard Red Line:
@@ -61,25 +60,21 @@ class HepaticSubagent(BaseOrganSubagent):
 
     def forward(
         self,
-        scaled_state: Union[np.ndarray, torch.Tensor],
-        raw_state: Optional[Union[np.ndarray, torch.Tensor]] = None,
+        scaled_state: np.ndarray,
+        raw_state: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         out = super().forward(scaled_state, raw_state=raw_state)
         if raw_state is not None:
-            raw_np = (
-                raw_state.detach().cpu().numpy()
-                if isinstance(raw_state, torch.Tensor)
-                else np.asarray(raw_state, dtype=np.float32)
-            )
+            raw_np = np.asarray(raw_state, dtype=np.float32)
             if raw_np.ndim == 1:
                 raw_np = raw_np.reshape(1, -1)
-            deltas = out["action_deltas"].clone()
+            deltas = out["action_deltas"].copy()
             for i in range(raw_np.shape[0]):
                 state = self._row_to_dict(raw_np[i])
                 if state["total_bilirubin"] > 4.0 or state["ast_level"] > 300.0:
-                    deltas[i, 0] = torch.clamp(deltas[i, 0] - 0.15, -1.0, 1.0)  # sepsis_resus_norepi_abx
-                    deltas[i, 2] = torch.clamp(deltas[i, 2] - 0.30, -1.0, 1.0)  # active_targeted_cooling
-                    deltas[i, 4] = torch.clamp(deltas[i, 4] + 0.25, -1.0, 1.0)  # metabolic load penalty
+                    deltas[i, 0] = float(np.clip(deltas[i, 0] - 0.15, -1.0, 1.0))
+                    deltas[i, 2] = float(np.clip(deltas[i, 2] - 0.30, -1.0, 1.0))
+                    deltas[i, 4] = float(np.clip(deltas[i, 4] + 0.25, -1.0, 1.0))
             out["action_deltas"] = deltas
         return out
 

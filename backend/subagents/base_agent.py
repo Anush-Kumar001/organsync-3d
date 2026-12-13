@@ -1,7 +1,7 @@
 """
 Shared hybrid organ subagent architecture combining:
 1. A calibrated scikit-learn RandomForestClassifier for current organ failure risk.
-2. A PyTorch MLP (action_effect_net) predicting 4-hour organ deltas across 5 actions.
+2. A pure NumPy MLP (loaded from backend/nn_weights.npz) predicting 4-hour organ deltas.
 3. Deterministic clinical safety "Hard Red Line" veto rules.
 """
 
@@ -12,22 +12,20 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import joblib
 import numpy as np
-import torch
-import torch.nn as nn
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 
-from backend.data.etl_icu import ACTION_NAMES, FEATURE_NAMES
+from backend.constants import ACTION_NAMES, FEATURE_NAMES
+from backend.nn_numpy import DEFAULT_NPZ_PATH, forward_organ_mlp, load_nn_weights
 
 
-class BaseOrganSubagent(nn.Module):
-    """Base class for hybrid RF + MLP + Hard-Red-Line ICU organ subagents."""
+class BaseOrganSubagent:
+    """Base class for hybrid RF + NumPy-MLP + Hard-Red-Line ICU organ subagents."""
 
     STATE_DIM: int = 12
     NUM_ACTIONS: int = 5
 
     def __init__(self, organ_name: str, organ_index: int) -> None:
-        super().__init__()
         self.organ_name = organ_name
         self.organ_index = organ_index
         self.feature_names = list(FEATURE_NAMES)
@@ -46,29 +44,15 @@ class BaseOrganSubagent(nn.Module):
             cv=3,
         )
         self._rf_fitted = False
-
-        # Takes [scaled_state (12), rf_risk (1)] -> 13 dims, outputs 5 action deltas in [-1, +1]
-        self.action_effect_net = nn.Sequential(
-            nn.Linear(13, 64),
-            nn.LayerNorm(64),
-            nn.SiLU(),
-            nn.Dropout(0.1),
-            nn.Linear(64, 32),
-            nn.SiLU(),
-            nn.Linear(32, 5),
-            nn.Tanh(),
-        )
+        self._nn_weights: Optional[Dict[str, np.ndarray]] = None
 
     def _row_to_dict(
-        self, raw_state_row: Union[np.ndarray, torch.Tensor, Sequence[float], Dict[str, float]]
+        self, raw_state_row: Union[np.ndarray, Sequence[float], Dict[str, float]]
     ) -> Dict[str, float]:
         """Convert a single 12-feature raw state row into a named feature dictionary."""
         if isinstance(raw_state_row, dict):
             return {k: float(v) for k, v in raw_state_row.items()}
-        if isinstance(raw_state_row, torch.Tensor):
-            arr = raw_state_row.detach().cpu().numpy().reshape(-1)
-        else:
-            arr = np.asarray(raw_state_row, dtype=np.float32).reshape(-1)
+        arr = np.asarray(raw_state_row, dtype=np.float32).reshape(-1)
         if arr.shape[0] != self.STATE_DIM:
             raise ValueError(
                 f"Expected raw_state_row of length {self.STATE_DIM}, got {arr.shape[0]}"
@@ -77,7 +61,7 @@ class BaseOrganSubagent(nn.Module):
 
     def check_hard_red_lines(
         self,
-        raw_state_row: Union[np.ndarray, torch.Tensor, Sequence[float], Dict[str, float]],
+        raw_state_row: Union[np.ndarray, Sequence[float], Dict[str, float]],
     ) -> Tuple[np.ndarray, List[str]]:
         """
         Evaluate deterministic clinical safety rules for a single patient state.
@@ -86,83 +70,71 @@ class BaseOrganSubagent(nn.Module):
             veto_mask: boolean np.ndarray of shape (5,) where True marks a blocked action.
             veto_reasons: list of human-readable veto explanations.
         """
-        veto_mask = np.zeros(self.NUM_ACTIONS, dtype=bool)
-        veto_reasons: List[str] = []
-        return veto_mask, veto_reasons
+        return np.zeros(self.NUM_ACTIONS, dtype=bool), []
 
-    def estimate_rf_risk(
-        self, scaled_state: Union[np.ndarray, torch.Tensor]
-    ) -> torch.Tensor:
+    def estimate_rf_risk(self, scaled_state: np.ndarray) -> np.ndarray:
         """Estimate organ failure probability [batch, 1] using the fitted Random Forest."""
-        if isinstance(scaled_state, torch.Tensor):
-            device = scaled_state.device
-            x_np = scaled_state.detach().cpu().numpy()
-        else:
-            device = next(self.action_effect_net.parameters()).device
-            x_np = np.asarray(scaled_state, dtype=np.float32)
-
+        x_np = np.asarray(scaled_state, dtype=np.float32)
         if x_np.ndim == 1:
             x_np = x_np.reshape(1, -1)
 
         if not self._rf_fitted:
-            probs = np.full((x_np.shape[0], 1), 0.5, dtype=np.float32)
-        else:
-            raw_probs = self.rf_model.predict_proba(x_np)
-            if raw_probs.shape[1] == 2:
-                probs = raw_probs[:, 1:2].astype(np.float32)
-            else:
-                probs = np.full(
-                    (x_np.shape[0], 1),
-                    float(self.rf_model.classes_[0]),
-                    dtype=np.float32,
-                )
+            return np.full((x_np.shape[0], 1), 0.5, dtype=np.float32)
 
-        return torch.from_numpy(probs).to(device=device, dtype=torch.float32)
+        raw_probs = self.rf_model.predict_proba(x_np)
+        if raw_probs.shape[1] == 2:
+            return raw_probs[:, 1:2].astype(np.float32)
+        return np.full(
+            (x_np.shape[0], 1),
+            float(self.rf_model.classes_[0]),
+            dtype=np.float32,
+        )
 
     def predict_action_deltas(
-        self, scaled_state: torch.Tensor, rf_risk: torch.Tensor
-    ) -> torch.Tensor:
-        """Forward pass through action_effect_net given [scaled_state (12), rf_risk (1)]."""
-        if scaled_state.ndim == 1:
-            scaled_state = scaled_state.unsqueeze(0)
-        if rf_risk.ndim == 1:
-            rf_risk = rf_risk.unsqueeze(-1)
-        x_in = torch.cat([scaled_state, rf_risk], dim=-1)
-        return self.action_effect_net(x_in)
+        self, scaled_state: np.ndarray, rf_risk: np.ndarray
+    ) -> np.ndarray:
+        """Pure NumPy forward pass given [scaled_state (12), rf_risk (1)]."""
+        s_np = np.asarray(scaled_state, dtype=np.float32)
+        r_np = np.asarray(rf_risk, dtype=np.float32)
+        if s_np.ndim == 1:
+            s_np = s_np.reshape(1, -1)
+        if r_np.ndim == 1:
+            r_np = r_np.reshape(-1, 1)
+
+        if self._nn_weights is None:
+            if DEFAULT_NPZ_PATH.exists():
+                self._nn_weights = load_nn_weights(DEFAULT_NPZ_PATH)
+            else:
+                return np.zeros((s_np.shape[0], self.NUM_ACTIONS), dtype=np.float32)
+
+        x_in = np.concatenate([s_np, r_np], axis=-1)
+        return forward_organ_mlp(x_in, self._nn_weights, self.organ_name)
 
     def forward(
         self,
-        scaled_state: Union[np.ndarray, torch.Tensor],
-        raw_state: Optional[Union[np.ndarray, torch.Tensor]] = None,
+        scaled_state: np.ndarray,
+        raw_state: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """
-        Run full hybrid inference:
-          - rf_risk: Tensor[batch, 1]
-          - action_deltas: Tensor[batch, 5]
-          - veto_mask: BoolTensor[batch, 5]
+        Run full hybrid inference in pure NumPy:
+          - rf_risk: np.ndarray[batch, 1]
+          - action_deltas: np.ndarray[batch, 5]
+          - veto_mask: np.ndarray[batch, 5] (bool)
           - veto_reasons: List[List[str]]
         """
-        device = next(self.action_effect_net.parameters()).device
-        if not isinstance(scaled_state, torch.Tensor):
-            scaled_t = torch.as_tensor(scaled_state, dtype=torch.float32, device=device)
-        else:
-            scaled_t = scaled_state.to(device=device, dtype=torch.float32)
+        scaled_np = np.asarray(scaled_state, dtype=np.float32)
+        if scaled_np.ndim == 1:
+            scaled_np = scaled_np.reshape(1, -1)
 
-        if scaled_t.ndim == 1:
-            scaled_t = scaled_t.unsqueeze(0)
-
-        batch_size = scaled_t.shape[0]
-        rf_risk = self.estimate_rf_risk(scaled_t)
-        action_deltas = self.predict_action_deltas(scaled_t, rf_risk)
+        batch_size = scaled_np.shape[0]
+        rf_risk = self.estimate_rf_risk(scaled_np)
+        action_deltas = self.predict_action_deltas(scaled_np, rf_risk)
 
         veto_rows: List[np.ndarray] = []
         reasons_batch: List[List[str]] = []
 
         if raw_state is not None:
-            if isinstance(raw_state, torch.Tensor):
-                raw_np = raw_state.detach().cpu().numpy()
-            else:
-                raw_np = np.asarray(raw_state, dtype=np.float32)
+            raw_np = np.asarray(raw_state, dtype=np.float32)
             if raw_np.ndim == 1:
                 raw_np = raw_np.reshape(1, -1)
             for i in range(batch_size):
@@ -174,9 +146,7 @@ class BaseOrganSubagent(nn.Module):
                 veto_rows.append(np.zeros(self.NUM_ACTIONS, dtype=bool))
                 reasons_batch.append([])
 
-        veto_mask = torch.as_tensor(
-            np.stack(veto_rows, axis=0), dtype=torch.bool, device=device
-        )
+        veto_mask = np.stack(veto_rows, axis=0).astype(bool)
 
         return {
             "rf_risk": rf_risk,
@@ -185,30 +155,32 @@ class BaseOrganSubagent(nn.Module):
             "veto_reasons": reasons_batch,
         }
 
-    def save_checkpoints(self, weights_dir: Union[str, Path]) -> Tuple[Path, Path]:
-        """Save {organ}_rf.joblib and {organ}_nn.pt into weights_dir."""
+    def __call__(
+        self,
+        scaled_state: np.ndarray,
+        raw_state: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        return self.forward(scaled_state, raw_state=raw_state)
+
+    def load_checkpoints(
+        self,
+        weights_dir: Union[str, Path],
+        nn_weights: Optional[Dict[str, np.ndarray]] = None,
+    ) -> None:
+        """Load {organ}_rf.joblib and NumPy MLP weights from nn_weights.npz."""
         wdir = Path(weights_dir)
-        wdir.mkdir(parents=True, exist_ok=True)
         rf_path = wdir / f"{self.organ_name}_rf.joblib"
-        nn_path = wdir / f"{self.organ_name}_nn.pt"
-
-        joblib.dump({"model": self.rf_model, "fitted": self._rf_fitted}, rf_path)
-        torch.save(self.action_effect_net.state_dict(), nn_path)
-        return rf_path, nn_path
-
-    def load_checkpoints(self, weights_dir: Union[str, Path]) -> None:
-        """Load {organ}_rf.joblib and {organ}_nn.pt from weights_dir."""
-        wdir = Path(weights_dir)
-        rf_path = wdir / f"{self.organ_name}_rf.joblib"
-        nn_path = wdir / f"{self.organ_name}_nn.pt"
-
         rf_bundle = joblib.load(rf_path)
         self.rf_model = rf_bundle["model"]
         self._rf_fitted = bool(rf_bundle.get("fitted", True))
 
-        state_dict = torch.load(nn_path, map_location="cpu", weights_only=True)
-        self.action_effect_net.load_state_dict(state_dict)
-        self.action_effect_net.eval()
+        if nn_weights is not None:
+            self._nn_weights = nn_weights
+        else:
+            npz_path = wdir.parent / "nn_weights.npz"
+            if not npz_path.exists():
+                npz_path = DEFAULT_NPZ_PATH
+            self._nn_weights = load_nn_weights(npz_path)
 
 
 def train_organ_subagent(
@@ -221,13 +193,11 @@ def train_organ_subagent(
     seed: int = 42,
 ) -> Tuple[BaseOrganSubagent, float, float]:
     """
-    Shared training routine for any BaseOrganSubagent:
-      1. Patient-grouped 80/20 split on processed_icu.npz.
-      2. Fit RandomForestClassifier on y_organ_risk[:, organ_index].
-      3. Train action_effect_net with MSELoss on y_action_deltas[:, organ_index, :].
-      4. Save {organ}_rf.joblib and {organ}_nn.pt to weights_dir.
-    Returns (agent, val_auroc, val_mse).
+    Offline training routine (imports torch lazily only when training).
+    Saves {organ}_rf.joblib and {organ}_nn.pt to weights_dir.
     """
+    import torch
+    import torch.nn as nn
     from sklearn.metrics import mean_squared_error, roc_auc_score
     from sklearn.model_selection import GroupShuffleSplit
     from torch.utils.data import DataLoader, TensorDataset
@@ -258,34 +228,52 @@ def train_organ_subagent(
     rf_train_risk = agent.estimate_rf_risk(X_train)
     rf_val_risk = agent.estimate_rf_risk(X_val)
 
+    mlp = nn.Sequential(
+        nn.Linear(13, 64),
+        nn.LayerNorm(64),
+        nn.SiLU(),
+        nn.Dropout(0.1),
+        nn.Linear(64, 32),
+        nn.SiLU(),
+        nn.Linear(32, 5),
+        nn.Tanh(),
+    )
+
     train_ds = TensorDataset(
         torch.from_numpy(X_train),
-        rf_train_risk,
+        torch.from_numpy(rf_train_risk),
         torch.from_numpy(y_delta_train),
     )
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
 
-    optimizer = torch.optim.AdamW(
-        agent.action_effect_net.parameters(), lr=lr, weight_decay=1e-4
-    )
+    optimizer = torch.optim.AdamW(mlp.parameters(), lr=lr, weight_decay=1e-4)
     criterion = nn.MSELoss()
 
-    agent.action_effect_net.train()
+    mlp.train()
     for _epoch in range(epochs):
         for bx, brf, by in train_loader:
             optimizer.zero_grad()
-            preds = agent.predict_action_deltas(bx, brf)
+            preds = mlp(torch.cat([bx, brf], dim=-1))
             loss = criterion(preds, by)
             loss.backward()
             optimizer.step()
 
-    agent.action_effect_net.eval()
+    mlp.eval()
     with torch.no_grad():
-        val_preds = agent.predict_action_deltas(
-            torch.from_numpy(X_val), rf_val_risk
+        val_preds = mlp(
+            torch.cat([torch.from_numpy(X_val), torch.from_numpy(rf_val_risk)], dim=-1)
         ).numpy()
     val_mse = float(mean_squared_error(y_delta_val, val_preds))
 
-    rf_path, nn_path = agent.save_checkpoints(weights_dir)
-    print(f"[{agent.organ_name.capitalize()}] Validation AUROC: {val_auroc:.4f} | MSE: {val_mse:.6f} | Saved: {rf_path.name}, {nn_path.name}")
+    wdir = Path(weights_dir)
+    wdir.mkdir(parents=True, exist_ok=True)
+    rf_path = wdir / f"{agent.organ_name}_rf.joblib"
+    nn_path = wdir / f"{agent.organ_name}_nn.pt"
+    joblib.dump({"model": agent.rf_model, "fitted": agent._rf_fitted}, rf_path)
+    torch.save(mlp.state_dict(), nn_path)
+
+    print(
+        f"[{agent.organ_name.capitalize()}] Validation AUROC: {val_auroc:.4f} | "
+        f"MSE: {val_mse:.6f} | Saved: {rf_path.name}, {nn_path.name}"
+    )
     return agent, val_auroc, val_mse

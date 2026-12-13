@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
-import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -31,7 +30,7 @@ class PulmonarySubagent(BaseOrganSubagent):
 
     def check_hard_red_lines(
         self,
-        raw_state_row: Union[np.ndarray, torch.Tensor, Sequence[float], Dict[str, float]],
+        raw_state_row: Union[np.ndarray, Sequence[float], Dict[str, float]],
     ) -> Tuple[np.ndarray, List[str]]:
         """
         Pulmonary Hard Red Line:
@@ -61,26 +60,19 @@ class PulmonarySubagent(BaseOrganSubagent):
 
     def forward(
         self,
-        scaled_state: Union[np.ndarray, torch.Tensor],
-        raw_state: Optional[Union[np.ndarray, torch.Tensor]] = None,
+        scaled_state: np.ndarray,
+        raw_state: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         out = super().forward(scaled_state, raw_state=raw_state)
         if raw_state is not None:
-            raw_np = (
-                raw_state.detach().cpu().numpy()
-                if isinstance(raw_state, torch.Tensor)
-                else np.asarray(raw_state, dtype=np.float32)
-            )
+            raw_np = np.asarray(raw_state, dtype=np.float32)
             if raw_np.ndim == 1:
                 raw_np = raw_np.reshape(1, -1)
-            deltas = out["action_deltas"].clone()
+            deltas = out["action_deltas"].copy()
             for i in range(raw_np.shape[0]):
                 state = self._row_to_dict(raw_np[i])
                 if state["pao2_fio2_ratio"] < 200.0:
-                    # Strong positive recovery (+0.45 -> -0.45 risk delta) for lung_protective_vent_prone (idx 1)
-                    deltas[i, 1] = torch.clamp(
-                        torch.minimum(deltas[i, 1], torch.tensor(-0.45)), -1.0, 1.0
-                    )
+                    deltas[i, 1] = float(np.clip(min(deltas[i, 1], -0.45), -1.0, 1.0))
             out["action_deltas"] = deltas
         return out
 

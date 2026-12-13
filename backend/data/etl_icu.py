@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
+from backend.constants import ACTION_NAMES, FEATURE_NAMES, ORGAN_NAMES
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",

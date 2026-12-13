@@ -14,6 +14,11 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend.api.main import app  # noqa: E402
 
 
+def test_runtime_has_no_torch_or_etl_pandas() -> None:
+    assert "torch" not in sys.modules
+    assert "backend.data.etl_icu" not in sys.modules
+
+
 def test_presets_endpoint() -> None:
     with TestClient(app) as client:
         resp = client.get("/api/presets")

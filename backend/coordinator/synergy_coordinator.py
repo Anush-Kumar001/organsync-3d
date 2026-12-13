@@ -1,5 +1,5 @@
 """
-Multi-Organ Synergy Coordinator (neuro-symbolic + survival prediction).
+Multi-Organ Synergy Coordinator (neuro-symbolic + pure NumPy survival prediction).
 Aggregates all 5 organ subagents, filters 15 candidate protocols (5 single + 10 pairs)
 through Cross-Organ Veto and Synergy rules, exposes 1-Organ / 2-Organ / 3+ Organ tiers,
 and predicts diverging baseline vs. post-synergy 24h survival trajectories.
@@ -14,17 +14,13 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import joblib
 import numpy as np
-import torch
-import torch.nn as nn
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import GroupShuffleSplit
-from torch.utils.data import DataLoader, TensorDataset
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.data.etl_icu import ACTION_NAMES, FEATURE_NAMES, ORGAN_NAMES  # noqa: E402
+from backend.constants import ACTION_NAMES, FEATURE_NAMES, ORGAN_NAMES  # noqa: E402
+from backend.nn_numpy import DEFAULT_NPZ_PATH, forward_survival_mlp, load_nn_weights  # noqa: E402
 from backend.subagents.cardio_agent import CardioSubagent  # noqa: E402
 from backend.subagents.hepatic_agent import HepaticSubagent  # noqa: E402
 from backend.subagents.neuro_agent import NeuroSubagent  # noqa: E402
@@ -64,38 +60,25 @@ def build_diverging_timeline(
     ]
 
 
-class MultiOrganSynergyCoordinator(nn.Module):
-    """Coordinates all 5 organ subagents and predicts patient survival."""
+class MultiOrganSynergyCoordinator:
+    """Coordinates all 5 organ subagents and predicts patient survival in pure NumPy."""
 
     def __init__(self, weights_dir: Union[str, Path] = DEFAULT_WEIGHTS_DIR) -> None:
-        super().__init__()
         self.weights_dir = Path(weights_dir)
         self.organ_names = list(ORGAN_NAMES)
         self.action_names = list(ACTION_NAMES)
         self.feature_names = list(FEATURE_NAMES)
 
-        self.subagents = nn.ModuleList(
-            [
-                PulmonarySubagent(),
-                RenalSubagent(),
-                HepaticSubagent(),
-                CardioSubagent(),
-                NeuroSubagent(),
-            ]
-        )
-
-        # Survival prediction MLP: [scaled_state (12), organ_risks (5), net_organ_deltas (5)] -> 22
-        self.survival_net = nn.Sequential(
-            nn.Linear(12 + 5 + 5, 64),
-            nn.LayerNorm(64),
-            nn.SiLU(),
-            nn.Linear(64, 32),
-            nn.SiLU(),
-            nn.Linear(32, 1),
-            nn.Sigmoid(),
-        )
+        self.subagents = [
+            PulmonarySubagent(),
+            RenalSubagent(),
+            HepaticSubagent(),
+            CardioSubagent(),
+            NeuroSubagent(),
+        ]
 
         self.scaler = None
+        self._nn_weights: Optional[Dict[str, np.ndarray]] = None
         self._load_subagents_and_scaler()
 
     def _load_subagents_and_scaler(self) -> None:
@@ -103,27 +86,23 @@ class MultiOrganSynergyCoordinator(nn.Module):
         if scaler_path.exists():
             self.scaler = joblib.load(scaler_path)
 
+        npz_path = self.weights_dir.parent / "nn_weights.npz"
+        if not npz_path.exists():
+            npz_path = DEFAULT_NPZ_PATH
+        if npz_path.exists():
+            self._nn_weights = load_nn_weights(npz_path)
+
         for agent in self.subagents:
             rf_path = self.weights_dir / f"{agent.organ_name}_rf.joblib"
-            nn_path = self.weights_dir / f"{agent.organ_name}_nn.pt"
-            if rf_path.exists() and nn_path.exists():
-                agent.load_checkpoints(self.weights_dir)
+            if rf_path.exists():
+                agent.load_checkpoints(self.weights_dir, nn_weights=self._nn_weights)
                 agent.rf_model.n_jobs = 1
 
-        surv_path = self.weights_dir / "survival_net.pt"
-        if surv_path.exists():
-            self.survival_net.load_state_dict(
-                torch.load(surv_path, map_location="cpu", weights_only=True)
-            )
-            self.survival_net.eval()
-
-    def scale_raw_state(self, raw_state: np.ndarray) -> torch.Tensor:
+    def scale_raw_state(self, raw_state: np.ndarray) -> np.ndarray:
         """Normalize raw_state [batch, 12] using fitted state_scaler.joblib."""
         if self.scaler is not None:
-            scaled_np = self.scaler.transform(raw_state).astype(np.float32)
-        else:
-            scaled_np = raw_state.astype(np.float32)
-        return torch.from_numpy(scaled_np)
+            return self.scaler.transform(raw_state).astype(np.float32)
+        return raw_state.astype(np.float32)
 
     def _apply_clinical_delta_calibration(
         self, raw_np: np.ndarray, recovery_np: np.ndarray
@@ -131,7 +110,7 @@ class MultiOrganSynergyCoordinator(nn.Module):
         """
         Ensure guideline-aligned clinical recovery deltas:
           - [0] sepsis_resus_norepi_abx: +0.45 Cardio, +0.22 Renal when MAP < 65
-          - [1] lung_protective_vent_prone: +0.45 Pulmonary when PaO2/FiO2 < 200
+          - [1] lung_protective_vent: +0.45 Pulmonary when PaO2/FiO2 < 200
           - [2] active_targeted_cooling: +0.35 Pulmonary, +0.30 Hepatic, +0.45 Neuro when Temp >= 103F
         """
         calibrated = recovery_np.copy()
@@ -141,14 +120,14 @@ class MultiOrganSynergyCoordinator(nn.Module):
 
         for b in range(raw_np.shape[0]):
             if raw_np[b, map_idx] < 65.0:
-                calibrated[b, 3, 0] = max(calibrated[b, 3, 0], 0.45)  # Cardio Hour-1 Bundle
-                calibrated[b, 1, 0] = max(calibrated[b, 1, 0], 0.22)  # Renal perfusion
+                calibrated[b, 3, 0] = max(calibrated[b, 3, 0], 0.45)
+                calibrated[b, 1, 0] = max(calibrated[b, 1, 0], 0.22)
             if raw_np[b, pf_idx] < 200.0:
-                calibrated[b, 0, 1] = max(calibrated[b, 0, 1], 0.45)  # ARDSNet lung protective
+                calibrated[b, 0, 1] = max(calibrated[b, 0, 1], 0.45)
             if raw_np[b, temp_idx] >= 103.0:
-                calibrated[b, 0, 2] = max(calibrated[b, 0, 2], 0.35)  # Pulmonary cooling
-                calibrated[b, 2, 2] = max(calibrated[b, 2, 2], 0.30)  # Hepatic cooling
-                calibrated[b, 4, 2] = max(calibrated[b, 4, 2], 0.45)  # Neuro cooling
+                calibrated[b, 0, 2] = max(calibrated[b, 0, 2], 0.35)
+                calibrated[b, 2, 2] = max(calibrated[b, 2, 2], 0.30)
+                calibrated[b, 4, 2] = max(calibrated[b, 4, 2], 0.45)
 
         return np.clip(calibrated, -1.0, 1.0)
 
@@ -160,8 +139,7 @@ class MultiOrganSynergyCoordinator(nn.Module):
     ) -> Dict[str, Any]:
         """
         Evaluate all 5 single actions and 10 two-action pairs (15 candidates total)
-        for a single patient, returning top_3 synergistic protocols, tier winners
-        (single_organ_best, two_organ_synergy, multi_organ_supreme), and vetoed actions.
+        for a single patient.
         """
         vetoed_actions: List[Dict[str, Any]] = []
         for a_idx, a_name in enumerate(self.action_names):
@@ -214,7 +192,6 @@ class MultiOrganSynergyCoordinator(nn.Module):
                 - (0.5 * float(np.std(net_deltas)))
             )
 
-            # Enforce strict phase ordering: Phase 1 (0, 1, 2) in Hour 0-1 ahead of Phase 2 CRRT (3) in Hour 1-4
             ordered_proto = sorted(proto)
             phase_label = lambda idx: (
                 "Hour 0-1" if idx in (0, 1, 2) else ("Hour 1-4" if idx == 3 else "Hour 4-24")
@@ -258,29 +235,30 @@ class MultiOrganSynergyCoordinator(nn.Module):
 
     def predict_survival(
         self,
-        scaled_state: torch.Tensor,
-        organ_risks: torch.Tensor,
-        net_organ_deltas: torch.Tensor,
-    ) -> torch.Tensor:
-        """Predict survival probability [batch, 1] given state, risks, and deltas."""
-        x_in = torch.cat([scaled_state, organ_risks, net_organ_deltas], dim=-1)
-        return self.survival_net(x_in)
+        scaled_state: np.ndarray,
+        organ_risks: np.ndarray,
+        net_organ_deltas: np.ndarray,
+    ) -> np.ndarray:
+        """Pure NumPy survival probability [batch, 1] given state, risks, and deltas."""
+        x_in = np.concatenate([scaled_state, organ_risks, net_organ_deltas], axis=-1).astype(
+            np.float32
+        )
+        if self._nn_weights is None:
+            return np.full((x_in.shape[0], 1), 0.5, dtype=np.float32)
+        return forward_survival_mlp(x_in, self._nn_weights)
 
     def _score_protocol_survival(
         self,
         proto: Optional[Dict[str, Any]],
-        scaled_row: torch.Tensor,
-        risks_row: torch.Tensor,
+        scaled_row: np.ndarray,
+        risks_row: np.ndarray,
         base_prob: float,
         mean_risk: float,
     ) -> Optional[Dict[str, Any]]:
         if proto is None:
             return None
-        deltas_t = torch.from_numpy(proto["net_organ_deltas"]).unsqueeze(0)
-        with torch.no_grad():
-            post_prob = float(
-                self.predict_survival(scaled_row, risks_row, deltas_t)[0, 0].item()
-            )
+        deltas_arr = proto["net_organ_deltas"][None, :]
+        post_prob = float(self.predict_survival(scaled_row, risks_row, deltas_arr)[0, 0])
         enriched = dict(proto)
         enriched["survival_prob"] = round(post_prob, 4)
         enriched["absolute_lift"] = round(post_prob - base_prob, 4)
@@ -291,42 +269,33 @@ class MultiOrganSynergyCoordinator(nn.Module):
         )
         return enriched
 
-    def forward(
-        self, raw_state: Union[np.ndarray, torch.Tensor]
-    ) -> Dict[str, Any]:
-        """Run full multi-organ coordination on raw_state [batch, 12]."""
-        if isinstance(raw_state, torch.Tensor):
-            raw_np = raw_state.detach().cpu().numpy().astype(np.float32)
-        else:
-            raw_np = np.asarray(raw_state, dtype=np.float32)
-
+    def forward(self, raw_state: np.ndarray) -> Dict[str, Any]:
+        """Run full multi-organ coordination on raw_state [batch, 12] in pure NumPy."""
+        raw_np = np.asarray(raw_state, dtype=np.float32)
         if raw_np.ndim == 1:
             raw_np = raw_np.reshape(1, -1)
 
         batch_size = raw_np.shape[0]
-        scaled_t = self.scale_raw_state(raw_np)
+        scaled_np = self.scale_raw_state(raw_np)
 
-        risks_list: List[torch.Tensor] = []
-        deltas_list: List[torch.Tensor] = []
-        veto_list: List[torch.Tensor] = []
+        risks_list: List[np.ndarray] = []
+        deltas_list: List[np.ndarray] = []
+        veto_list: List[np.ndarray] = []
         reasons_per_organ: List[List[List[str]]] = []
 
-        with torch.no_grad():
-            for agent in self.subagents:
-                out = agent(scaled_t, raw_state=raw_np)
-                risks_list.append(out["rf_risk"])
-                deltas_list.append(out["action_deltas"])
-                veto_list.append(out["veto_mask"])
-                reasons_per_organ.append(out["veto_reasons"])
+        for agent in self.subagents:
+            out = agent(scaled_np, raw_state=raw_np)
+            risks_list.append(out["rf_risk"])
+            deltas_list.append(out["action_deltas"])
+            veto_list.append(out["veto_mask"])
+            reasons_per_organ.append(out["veto_reasons"])
 
-        organ_risks = torch.cat(risks_list, dim=1)
-        raw_action_deltas = torch.stack(deltas_list, dim=1)
-        recovery_np = self._apply_clinical_delta_calibration(
-            raw_np, -raw_action_deltas.detach().cpu().numpy()
+        organ_risks = np.concatenate(risks_list, axis=1)
+        raw_action_deltas = np.stack(deltas_list, axis=1)
+        recovery_deltas = self._apply_clinical_delta_calibration(
+            raw_np, -raw_action_deltas
         )
-        recovery_deltas = torch.from_numpy(recovery_np)
-        veto_masks = torch.stack(veto_list, dim=1)
-        veto_np = veto_masks.detach().cpu().numpy()
+        veto_masks = np.stack(veto_list, axis=1)
 
         top_protocols_batch: List[List[Dict[str, Any]]] = []
         vetoed_actions_batch: List[List[Dict[str, Any]]] = []
@@ -335,20 +304,19 @@ class MultiOrganSynergyCoordinator(nn.Module):
         supreme_batch: List[Optional[Dict[str, Any]]] = []
         best_deltas_np = np.zeros((batch_size, 5), dtype=np.float32)
 
-        zero_deltas_t = torch.zeros((batch_size, 5), dtype=torch.float32)
-        with torch.no_grad():
-            baseline_surv = self.predict_survival(scaled_t, organ_risks, zero_deltas_t)
+        zero_deltas_np = np.zeros((batch_size, 5), dtype=np.float32)
+        baseline_surv = self.predict_survival(scaled_np, organ_risks, zero_deltas_np)
 
         for b in range(batch_size):
             b_reasons = [reasons_per_organ[o][b] for o in range(5)]
             eval_out = self._evaluate_candidates(
-                recovery_deltas=recovery_np[b],
-                veto_masks=veto_np[b],
+                recovery_deltas=recovery_deltas[b],
+                veto_masks=veto_masks[b],
                 veto_reasons_by_organ=b_reasons,
             )
-            base_p = float(baseline_surv[b, 0].item())
-            mean_r = float(organ_risks[b].mean().item())
-            s_row = scaled_t[b : b + 1]
+            base_p = float(baseline_surv[b, 0])
+            mean_r = float(organ_risks[b].mean())
+            s_row = scaled_np[b : b + 1]
             r_row = organ_risks[b : b + 1]
 
             top_3 = [
@@ -377,17 +345,15 @@ class MultiOrganSynergyCoordinator(nn.Module):
             if eval_out["top_3"]:
                 best_deltas_np[b] = eval_out["top_3"][0]["net_organ_deltas"]
 
-        best_deltas_t = torch.from_numpy(best_deltas_np)
-        with torch.no_grad():
-            post_synergy_surv = self.predict_survival(scaled_t, organ_risks, best_deltas_t)
+        post_synergy_surv = self.predict_survival(scaled_np, organ_risks, best_deltas_np)
 
-        first_base = float(baseline_surv[0, 0].item())
-        first_post = float(post_synergy_surv[0, 0].item())
+        first_base = float(baseline_surv[0, 0])
+        first_post = float(post_synergy_surv[0, 0])
         first_lift = first_post - first_base
         first_curve = build_diverging_timeline(
             base_prob=first_base,
             post_prob=first_post,
-            mean_organ_risk=float(organ_risks[0].mean().item()),
+            mean_organ_risk=float(organ_risks[0].mean()),
         )
         milestones = {
             "hour_1": [first_curve[1]["synergy"]],
@@ -424,6 +390,9 @@ class MultiOrganSynergyCoordinator(nn.Module):
             "timeline_curve": first_curve,
         }
 
+    def __call__(self, raw_state: np.ndarray) -> Dict[str, Any]:
+        return self.forward(raw_state)
+
 
 def train_survival_net(
     data_path: Path = DEFAULT_DATA_PATH,
@@ -434,10 +403,15 @@ def train_survival_net(
     seed: int = 42,
 ) -> Tuple[MultiOrganSynergyCoordinator, float]:
     """
-    Train survival_net inside MultiOrganSynergyCoordinator using
-    inverse-probability-weighted (IPW) Binary Cross-Entropy loss, calibrated
-    so multi-organ crisis baseline is ~18-28% and multi-organ rescue yields +35-45% lift.
+    Offline training for survival_net (imports torch lazily only when training).
+    Saves backend/weights/survival_net.pt.
     """
+    import torch
+    import torch.nn as nn
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import GroupShuffleSplit
+    from torch.utils.data import DataLoader, TensorDataset
+
     torch.manual_seed(seed)
     np.random.seed(seed)
 
@@ -450,13 +424,11 @@ def train_survival_net(
 
     coordinator = MultiOrganSynergyCoordinator(weights_dir=weights_dir)
 
-    with torch.no_grad():
-        risks_cols = [
-            agent.estimate_rf_risk(X_state).numpy() for agent in coordinator.subagents
-        ]
+    risks_cols = [
+        agent.estimate_rf_risk(X_state) for agent in coordinator.subagents
+    ]
     organ_risks = np.concatenate(risks_cols, axis=1).astype(np.float32)
 
-    # Calibrate severity-adjusted baseline target so 5-organ failure reflects ~22% survival
     organ_count = y_risk.sum(axis=1, keepdims=True)
     base_target = np.clip(
         0.70 * y_survival + 0.30 * (1.0 - 0.16 * organ_count), 0.15, 0.98
@@ -514,26 +486,39 @@ def train_survival_net(
     )
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
 
-    optimizer = torch.optim.AdamW(
-        coordinator.survival_net.parameters(), lr=lr, weight_decay=1e-4
+    survival_net = nn.Sequential(
+        nn.Linear(22, 64),
+        nn.LayerNorm(64),
+        nn.SiLU(),
+        nn.Linear(64, 32),
+        nn.SiLU(),
+        nn.Linear(32, 1),
+        nn.Sigmoid(),
     )
+
+    optimizer = torch.optim.AdamW(survival_net.parameters(), lr=lr, weight_decay=1e-4)
     bce = nn.BCELoss(reduction="none")
 
-    coordinator.survival_net.train()
+    survival_net.train()
     for _epoch in range(epochs):
         for bx, br, bd, by, bw in train_loader:
             optimizer.zero_grad()
-            preds = coordinator.predict_survival(bx, br, bd)
+            preds = survival_net(torch.cat([bx, br, bd], dim=-1))
             loss = (bce(preds, by) * bw).mean()
             loss.backward()
             optimizer.step()
 
-    coordinator.survival_net.eval()
+    survival_net.eval()
     with torch.no_grad():
-        val_preds = coordinator.predict_survival(
-            torch.from_numpy(X_state[val_idx]),
-            torch.from_numpy(organ_risks[val_idx]),
-            torch.zeros((len(val_idx), 5), dtype=torch.float32),
+        val_preds = survival_net(
+            torch.cat(
+                [
+                    torch.from_numpy(X_state[val_idx]),
+                    torch.from_numpy(organ_risks[val_idx]),
+                    torch.zeros((len(val_idx), 5), dtype=torch.float32),
+                ],
+                dim=-1,
+            )
         )
         val_loss = float(
             bce(val_preds, torch.from_numpy(base_target[val_idx])).mean().item()
@@ -541,7 +526,7 @@ def train_survival_net(
 
     save_path = weights_dir / "survival_net.pt"
     weights_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(coordinator.survival_net.state_dict(), save_path)
+    torch.save(survival_net.state_dict(), save_path)
     print(f"Saved {save_path} | Validation BCE Loss: {val_loss:.4f}")
     return coordinator, val_loss
 

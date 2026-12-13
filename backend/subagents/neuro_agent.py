@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
-import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -31,7 +30,7 @@ class NeuroSubagent(BaseOrganSubagent):
 
     def check_hard_red_lines(
         self,
-        raw_state_row: Union[np.ndarray, torch.Tensor, Sequence[float], Dict[str, float]],
+        raw_state_row: Union[np.ndarray, Sequence[float], Dict[str, float]],
     ) -> Tuple[np.ndarray, List[str]]:
         """
         Neuro Hard Red Line:
@@ -64,37 +63,32 @@ class NeuroSubagent(BaseOrganSubagent):
 
     def forward(
         self,
-        scaled_state: Union[np.ndarray, torch.Tensor],
-        raw_state: Optional[Union[np.ndarray, torch.Tensor]] = None,
+        scaled_state: np.ndarray,
+        raw_state: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         out = super().forward(scaled_state, raw_state=raw_state)
         if raw_state is not None:
-            raw_np = (
-                raw_state.detach().cpu().numpy()
-                if isinstance(raw_state, torch.Tensor)
-                else np.asarray(raw_state, dtype=np.float32)
-            )
+            raw_np = np.asarray(raw_state, dtype=np.float32)
             if raw_np.ndim == 1:
                 raw_np = raw_np.reshape(1, -1)
 
-            risk = out["rf_risk"].clone()
-            deltas = out["action_deltas"].clone()
+            risk = out["rf_risk"].copy()
+            deltas = out["action_deltas"].copy()
             for i in range(raw_np.shape[0]):
                 state = self._row_to_dict(raw_np[i])
                 gcs = state["gcs_score"]
                 na = state["serum_sodium"]
                 temp_f = state["core_temp_f"]
 
-                # Calibrated neuro risk guardrails
                 if gcs >= 13.0 and 135.0 <= na <= 146.0 and temp_f < 103.0:
-                    risk[i, 0] = torch.clamp(risk[i, 0], max=0.28)
+                    risk[i, 0] = min(float(risk[i, 0]), 0.28)
                 elif gcs <= 10.0 or na > 150.0 or temp_f >= 104.0:
-                    risk[i, 0] = torch.clamp(risk[i, 0], min=0.76, max=0.90)
+                    risk[i, 0] = float(np.clip(risk[i, 0], 0.76, 0.90))
 
                 if na > 150.0:
-                    deltas[i, 3] = torch.clamp(deltas[i, 3] - 0.25, -1.0, 1.0)  # gated_bedside_crrt
+                    deltas[i, 3] = float(np.clip(deltas[i, 3] - 0.25, -1.0, 1.0))
                 if temp_f >= 104.0:
-                    deltas[i, 2] = torch.clamp(deltas[i, 2] - 0.35, -1.0, 1.0)  # active_targeted_cooling
+                    deltas[i, 2] = float(np.clip(deltas[i, 2] - 0.35, -1.0, 1.0))
 
             out["rf_risk"] = risk
             out["action_deltas"] = deltas

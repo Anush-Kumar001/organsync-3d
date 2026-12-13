@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Dict, List, Sequence, Tuple, Union
 
 import numpy as np
-import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -31,7 +30,7 @@ class RenalSubagent(BaseOrganSubagent):
 
     def check_hard_red_lines(
         self,
-        raw_state_row: Union[np.ndarray, torch.Tensor, Sequence[float], Dict[str, float]],
+        raw_state_row: Union[np.ndarray, Sequence[float], Dict[str, float]],
     ) -> Tuple[np.ndarray, List[str]]:
         """
         Renal Hard Red Lines:
