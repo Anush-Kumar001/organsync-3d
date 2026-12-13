@@ -1,0 +1,11 @@
+torch
+scikit-learn
+pandas
+numpy
+scipy
+joblib
+fastapi
+uvicorn
+pydantic
+pytest
+requests

@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: organsync-3d-icu-cdss
+    env: docker
+    plan: starter
+    healthCheckPath: /api/presets
+    envVars:
+      - key: PORT
+        value: 8000
