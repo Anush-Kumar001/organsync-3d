@@ -2,6 +2,20 @@
 
 **OrganSync 3D** is a neuro-symbolic, multi-organ Intensive Care Unit (ICU) Clinical Decision Support System pairing **5 hybrid Random Forest + PyTorch organ subagents** with a **Multi-Organ Synergy Coordinator** and an interactive **3D Holographic Digital Twin** (`React + Three.js + FastAPI`).
 
+![OrganSync 3D live dashboard showing five organ risks, the 3D digital twin, and ranked protocols](docs/live-dashboard.png)
+
+## Live Deployment (Vercel)
+
+| Service | URL |
+| :--- | :--- |
+| Frontend (React + Three.js) | https://organsync-3d-frontend.vercel.app |
+| Backend API (FastAPI) | https://organsync-3d-backend.vercel.app |
+| API health | https://organsync-3d-backend.vercel.app/ |
+| OpenAPI docs | https://organsync-3d-backend.vercel.app/docs |
+| Demo video (53 s, neural narration, subtitles) | https://organsync-3d-frontend.vercel.app/demo.mp4 |
+
+The backend deploys from the repository root (`main.py` → `backend.api.main:app`); the frontend is a separate Vercel project rooted at `frontend/` and reads `VITE_API_URL` at build time. `scikit-learn` is pinned to `1.8.0` so the shipped joblib models unpickle. Warm `/api/analyze` latency on the free tier is ~210 ms; cold starts add a few seconds while the five models load.
+
 ---
 
 ## Architecture Overview
@@ -52,6 +66,23 @@ Trained on `processed_icu.npz` (80/20 patient-grouped split):
 | Survival Network (`survival_net`) | IPW BCE Loss `0.2637` |
 | FastAPI `/api/analyze` Latency | `36.87 ms` (`< 50 ms` target) |
 
+> **Research prototype — not clinically validated and not a medical device.** The metrics above are an internal 80/20 split on the bundled eICU-CRD demo cohort, not external or prospective clinical validation. Do not use this system for clinical decisions.
+
+---
+
+## Repository Map
+
+| Path | Purpose |
+| :--- | :--- |
+| `frontend/` | React 18 + TypeScript + Vite UI, Three.js digital twin, demo video and favicon in `public/` |
+| `backend/api/` | FastAPI routes, request/response models, CORS, health check |
+| `backend/subagents/` | Five organ risk models and intervention-effect networks |
+| `backend/coordinator/` | 15-protocol synergy search, safety vetoes and survival projection |
+| `backend/weights/` | Shipped Random Forest joblib models and NumPy network weights |
+| `backend/data/` | eICU-CRD demo download/ETL pipeline and processed cohort |
+| `main.py`, `vercel.json` | Vercel backend entrypoint and function packaging |
+| `docs/` | README screenshot |
+
 ---
 
 ## Quick Start
@@ -66,3 +97,11 @@ docker build -t organsync-3d .
 docker run -p 8000:8000 organsync-3d
 ```
 FastAPI serves the built React SPA (`frontend/dist`) at `/` alongside `/api/presets` and `/api/analyze`.
+
+### API smoke test
+```bash
+curl -s https://organsync-3d-backend.vercel.app/api/presets
+open https://organsync-3d-backend.vercel.app/docs
+```
+
+The Vercel deployment uses two projects: the backend is rooted at the repository root (`main.py`), and the frontend is rooted at `frontend/` with `VITE_API_URL=https://organsync-3d-backend.vercel.app` set at build time.

@@ -167,6 +167,11 @@ app.add_middleware(
 )
 
 
+@app.get("/")
+def health_check() -> Dict[str, str]:
+    return {"status": "ok", "service": "organsync-3d"}
+
+
 def _status_level(risk: float) -> str:
     if risk >= 0.70:
         return "critical"

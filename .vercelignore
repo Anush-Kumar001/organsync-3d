@@ -1,0 +1,11 @@
+.git/
+.venv*/
+frontend/
+backend/tests/
+backend/weights/*.pt
+backend/data/raw/
+backend/data/download_icu_data.py
+backend/data/etl_icu.py
+backend/data/preprocess_icu_data.py
+backend/subagents/train_all_subagents.py
+backend/weights/export_nn_to_npz.py

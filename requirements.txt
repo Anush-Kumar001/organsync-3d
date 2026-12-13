@@ -1,0 +1,7 @@
+scikit-learn==1.8.0
+numpy
+joblib
+fastapi
+uvicorn
+pydantic
+requests
